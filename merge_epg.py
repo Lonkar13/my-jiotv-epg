@@ -1,129 +1,161 @@
 #!/usr/bin/env python3
-"""Merge mitthu786/tvepg (primary) and GaneshT2305/india-epg (gap/future-day fallback)
-into a single epg.xml.gz keyed by JioTV numeric channel IDs without overlapping shows.
+"""Fetch Today + Tomorrow EPG directly from JioTV's official API into epg.xml.gz
+with mitthu786/tvepg as a fallback if Jio's API is unreachable.
 """
 import gzip
-import re
+import json
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
-MITTHU_URL = "https://raw.githubusercontent.com/mitthu786/tvepg/main/epg.xml.gz"
-GANESH_URL = "https://GaneshT2305.github.io/india-epg/epg.xml.gz"
+CHANNELS_URL = "https://jiotvapi.cdn.jio.com/apis/v3.0/getMobileChannelList/get/?langId=6&devicetype=phone&os=android&usertype=JIO&version=343"
+EPG_URL = "https://jiotvapi.cdn.jio.com/apis/v1.3/getepg/get?channel_id={cid}&offset={offset}"
+FALLBACK_URL = "https://raw.githubusercontent.com/mitthu786/tvepg/main/epg.xml.gz"
+HEADERS = {"User-Agent": "plaYtv/7.1.5 (Linux;Android 9) ExoPlayerLib/2.11.7"}
+IST = timezone(timedelta(hours=5, minutes=30))
 OUTPUT_FILE = "epg.xml.gz"
 
 
-def fetch_xml(url: str) -> ET.Element | None:
+def fetch_json(url: str, timeout: int = 15) -> dict | None:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            raw = resp.read()
-        if url.endswith(".gz") or raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
-        return ET.fromstring(raw)
-    except Exception as exc:
-        print(f"[WARN] Failed to fetch {url}: {exc}")
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+cd ~/Downloads/jiotv-epg-merger
+
+cat << 'EOF' > merge_epg.py
+#!/usr/bin/env python3
+"""Fetch Today + Tomorrow EPG directly from JioTV's official API into epg.xml.gz
+with mitthu786/tvepg as a fallback if Jio's API is unreachable.
+"""
+import gzip
+import json
+import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+
+CHANNELS_URL = "https://jiotvapi.cdn.jio.com/apis/v3.0/getMobileChannelList/get/?langId=6&devicetype=phone&os=android&usertype=JIO&version=343"
+EPG_URL = "https://jiotvapi.cdn.jio.com/apis/v1.3/getepg/get?channel_id={cid}&offset={offset}"
+FALLBACK_URL = "https://raw.githubusercontent.com/mitthu786/tvepg/main/epg.xml.gz"
+HEADERS = {"User-Agent": "plaYtv/7.1.5 (Linux;Android 9) ExoPlayerLib/2.11.7"}
+IST = timezone(timedelta(hours=5, minutes=30))
+OUTPUT_FILE = "epg.xml.gz"
+
+
+def fetch_json(url: str, timeout: int = 15) -> dict | None:
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
         return None
 
 
-def norm_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+def fmt_ist(dt: datetime) -> str:
+    return dt.astimezone(IST).strftime("%Y%m%d%H%M%S +0530")
 
 
-def parse_start_date(start_attr: str) -> str:
-    return (start_attr or "")[:8]
+def parse_times(item: dict) -> tuple[str | None, str | None]:
+    se = item.get("startEpoch")
+    ee = item.get("endEpoch")
+    if se and ee:
+        return (
+            fmt_ist(datetime.fromtimestamp(int(se) / 1000, tz=timezone.utc)),
+            fmt_ist(datetime.fromtimestamp(int(ee) / 1000, tz=timezone.utc)),
+        )
+    sd = item.get("serverDate")
+    dur = int(item.get("duration") or 30)
+    if sd:
+        dt = datetime.fromisoformat(sd)
+        return fmt_ist(dt), fmt_ist(dt + timedelta(minutes=dur))
+    return None, None
 
 
-def merge(mitthu_root: ET.Element | None, ganesh_root: ET.Element | None) -> ET.Element:
+def fetch_channel_epg(cid: str) -> list[dict]:
+    items = []
+    for offset in (0, 1):  # Today and Tomorrow
+        data = fetch_json(EPG_URL.format(cid=cid, offset=offset), timeout=12)
+        if data and isinstance(data.get("epg"), list):
+            items.extend(data["epg"])
+    return items
+
+
+def build_from_jio_api() -> ET.Element | None:
+    ch_data = fetch_json(CHANNELS_URL, timeout=25)
+    channels = (ch_data or {}).get("result") or []
+    if not channels:
+        return None
+
     tv = ET.Element("tv")
-    tv.set("generator-info-name", "jiotv-epg-merger")
+    tv.set("generator-info-name", "jiotv-direct-api")
 
-    channels: dict[str, ET.Element] = {}
-    name_to_id: dict[str, str] = {}
-    mitthu_covered: set[tuple[str, str]] = set()
-    seen_programmes: set[tuple[str, str]] = set()
-    programmes: list[ET.Element] = []
+    cids = []
+    for ch in channels:
+        cid = str(ch.get("channel_id") or "").strip()
+        cname = str(ch.get("channel_name") or "").strip()
+        if not cid:
+            continue
+        cids.append(cid)
+        ch_el = ET.SubElement(tv, "channel", id=cid)
+        dn = ET.SubElement(ch_el, "display-name")
+        dn.text = cname or cid
+        logo = ch.get("logoUrl")
+        if logo:
+            icon_url = logo if str(logo).startswith("http") else f"https://jiotv.catchup.cdn.jio.com/dare_images/images/{logo}"
+            ET.SubElement(ch_el, "icon", src=icon_url)
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
-
-    # 1. Load primary (mitthu786) channels and programmes
-    if mitthu_root is not None:
-        for ch in mitthu_root.findall("channel"):
-            cid = ch.get("id", "").strip()
-            if not cid:
-                continue
-            channels[cid] = ch
-            for dn in ch.findall("display-name"):
-                key = norm_name(dn.text or "")
-                if not key:
+    seen: set[tuple[str, str]] = set()
+    prog_count = 0
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        futures = {pool.submit(fetch_channel_epg, cid): cid for cid in cids}
+        for fut in as_completed(futures):
+            cid = futures[fut]
+            for item in fut.result() or []:
+                start, stop = parse_times(item)
+                title = (item.get("showname") or "").strip()
+                if not start or not stop or not title:
                     continue
-                # Prefer numeric JioTV channel IDs over OTT IDs (e.g. sun195491)
-                if key not in name_to_id or (cid.isdigit() and not name_to_id[key].isdigit()):
-                    name_to_id[key] = cid
+                k = (cid, start)
+                if k in seen:
+                    continue
+                seen.add(k)
 
-        for prog in mitthu_root.findall("programme"):
-            cid = prog.get("channel", "").strip()
-            start = prog.get("start", "").strip()
-            day = parse_start_date(start)
-            if not cid or not start or day < cutoff:
-                continue
-            mitthu_covered.add((cid, day))
-            k = (cid, start)
-            if k not in seen_programmes:
-                seen_programmes.add(k)
-                programmes.append(prog)
+                attrs = {"start": start, "stop": stop, "channel": cid}
+                if item.get("srno"):
+                    attrs["catchup-id"] = str(item["srno"])
+                p_el = ET.SubElement(tv, "programme", **attrs)
+                ET.SubElement(p_el, "title").text = title
+                desc = (item.get("description") or item.get("episode_desc") or "").strip()
+                if desc:
+                    ET.SubElement(p_el, "desc").text = desc
+                cat = (item.get("showCategory") or "").strip()
+                if cat:
+                    ET.SubElement(p_el, "category").text = cat
+                poster = item.get("episodePoster")
+                if poster:
+                    p_url = poster if str(poster).startswith("http") else f"https://jiotv.catchup.cdn.jio.com/dare_images/shows/{poster}"
+                    ET.SubElement(p_el, "icon", src=p_url)
+                prog_count += 1
 
-    # 2. Only use GaneshT2305 for (channel, day) pairs NOT already covered by mitthu786
-    if ganesh_root is not None:
-        ganesh_to_target: dict[str, str] = {}
-        for ch in ganesh_root.findall("channel"):
-            gid = ch.get("id", "").strip()
-            if not gid:
-                continue
-            target_id = None
-            for dn in ch.findall("display-name"):
-                key = norm_name(dn.text or "")
-                if key in name_to_id:
-                    target_id = name_to_id[key]
-                    break
-            if target_id is None:
-                target_id = gid
-                if gid not in channels:
-                    channels[gid] = ch
-            ganesh_to_target[gid] = target_id
-
-        for prog in ganesh_root.findall("programme"):
-            gid = prog.get("channel", "").strip()
-            start = prog.get("start", "").strip()
-            day = parse_start_date(start)
-            if not gid or not start or day < cutoff:
-                continue
-            target_id = ganesh_to_target.get(gid, gid)
-            if (target_id, day) in mitthu_covered:
-                continue
-            k = (target_id, start)
-            if k not in seen_programmes:
-                seen_programmes.add(k)
-                prog.set("channel", target_id)
-                programmes.append(prog)
-
-    for ch in channels.values():
-        tv.append(ch)
-    for prog in programmes:
-        tv.append(prog)
-
-    print(f"[OK] Channels: {len(channels)}, Programmes: {len(programmes)}")
-    return tv
+    print(f"[OK] JioTV API -> Channels: {len(cids)}, Programmes: {prog_count}")
+    return tv if prog_count > 100 else None
 
 
 def main() -> None:
-    mitthu_root = fetch_xml(MITTHU_URL)
-    ganesh_root = fetch_xml(GANESH_URL)
-    if mitthu_root is None and ganesh_root is None:
-        raise SystemExit("Both EPG sources failed; keeping previous epg.xml.gz")
+    tv = build_from_jio_api()
+    if tv is None:
+        print("[WARN] JioTV API failed/blocked; falling back to mitthu786...")
+        req = urllib.request.Request(FALLBACK_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = gzip.decompress(resp.read())
+        with gzip.open(OUTPUT_FILE, "wb", compresslevel=9) as f:
+            f.write(raw)
+        print(f"[OK] Wrote fallback {OUTPUT_FILE}")
+        return
 
-    merged = merge(mitthu_root, ganesh_root)
-    xml_bytes = ET.tostring(merged, encoding="utf-8", xml_declaration=True)
+    xml_bytes = ET.tostring(tv, encoding="utf-8", xml_declaration=True)
     with gzip.open(OUTPUT_FILE, "wb", compresslevel=9) as f:
         f.write(xml_bytes)
     print(f"[OK] Wrote {OUTPUT_FILE} ({len(xml_bytes)} bytes uncompressed)")
