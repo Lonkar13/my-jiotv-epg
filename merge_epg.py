@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Merge mitthu786/tvepg (primary) and GaneshT2305/india-epg (multi-day fallback)
-into a single epg.xml.gz keyed by JioTV numeric channel IDs.
+"""Merge mitthu786/tvepg (primary) and GaneshT2305/india-epg (gap/future-day fallback)
+into a single epg.xml.gz keyed by JioTV numeric channel IDs without overlapping shows.
 """
 import gzip
 import re
@@ -40,6 +40,7 @@ def merge(mitthu_root: ET.Element | None, ganesh_root: ET.Element | None) -> ET.
 
     channels: dict[str, ET.Element] = {}
     name_to_id: dict[str, str] = {}
+    mitthu_covered: set[tuple[str, str]] = set()
     seen_programmes: set[tuple[str, str]] = set()
     programmes: list[ET.Element] = []
 
@@ -54,20 +55,25 @@ def merge(mitthu_root: ET.Element | None, ganesh_root: ET.Element | None) -> ET.
             channels[cid] = ch
             for dn in ch.findall("display-name"):
                 key = norm_name(dn.text or "")
-                if key and key not in name_to_id:
+                if not key:
+                    continue
+                # Prefer numeric JioTV channel IDs over OTT IDs (e.g. sun195491)
+                if key not in name_to_id or (cid.isdigit() and not name_to_id[key].isdigit()):
                     name_to_id[key] = cid
 
         for prog in mitthu_root.findall("programme"):
             cid = prog.get("channel", "").strip()
             start = prog.get("start", "").strip()
-            if not cid or not start or parse_start_date(start) < cutoff:
+            day = parse_start_date(start)
+            if not cid or not start or day < cutoff:
                 continue
+            mitthu_covered.add((cid, day))
             k = (cid, start)
             if k not in seen_programmes:
                 seen_programmes.add(k)
                 programmes.append(prog)
 
-    # 2. Map GaneshT2305 channels by display-name -> mitthu numeric ID (or keep original ID)
+    # 2. Only use GaneshT2305 for (channel, day) pairs NOT already covered by mitthu786
     if ganesh_root is not None:
         ganesh_to_target: dict[str, str] = {}
         for ch in ganesh_root.findall("channel"):
@@ -89,9 +95,12 @@ def merge(mitthu_root: ET.Element | None, ganesh_root: ET.Element | None) -> ET.
         for prog in ganesh_root.findall("programme"):
             gid = prog.get("channel", "").strip()
             start = prog.get("start", "").strip()
-            if not gid or not start or parse_start_date(start) < cutoff:
+            day = parse_start_date(start)
+            if not gid or not start or day < cutoff:
                 continue
             target_id = ganesh_to_target.get(gid, gid)
+            if (target_id, day) in mitthu_covered:
+                continue
             k = (target_id, start)
             if k not in seen_programmes:
                 seen_programmes.add(k)
