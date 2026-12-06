@@ -22,33 +22,6 @@ def fetch_json(url: str, timeout: int = 15) -> dict | None:
         req = urllib.request.Request(url, headers=HEADERS)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
-cd ~/Downloads/jiotv-epg-merger
-
-cat << 'EOF' > merge_epg.py
-#!/usr/bin/env python3
-"""Fetch Today + Tomorrow EPG directly from JioTV's official API into epg.xml.gz
-with mitthu786/tvepg as a fallback if Jio's API is unreachable.
-"""
-import gzip
-import json
-import urllib.request
-import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta, timezone
-
-CHANNELS_URL = "https://jiotvapi.cdn.jio.com/apis/v3.0/getMobileChannelList/get/?langId=6&devicetype=phone&os=android&usertype=JIO&version=343"
-EPG_URL = "https://jiotvapi.cdn.jio.com/apis/v1.3/getepg/get?channel_id={cid}&offset={offset}"
-FALLBACK_URL = "https://raw.githubusercontent.com/mitthu786/tvepg/main/epg.xml.gz"
-HEADERS = {"User-Agent": "plaYtv/7.1.5 (Linux;Android 9) ExoPlayerLib/2.11.7"}
-IST = timezone(timedelta(hours=5, minutes=30))
-OUTPUT_FILE = "epg.xml.gz"
-
-
-def fetch_json(url: str, timeout: int = 15) -> dict | None:
-    try:
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
 
@@ -75,7 +48,7 @@ def parse_times(item: dict) -> tuple[str | None, str | None]:
 
 def fetch_channel_epg(cid: str) -> list[dict]:
     items = []
-    for offset in (0, 1):  # Today and Tomorrow
+    for offset in (0, 1):
         data = fetch_json(EPG_URL.format(cid=cid, offset=offset), timeout=12)
         if data and isinstance(data.get("epg"), list):
             items.extend(data["epg"])
