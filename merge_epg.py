@@ -123,6 +123,15 @@ def main() -> None:
         req = urllib.request.Request(FALLBACK_URL, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=45) as resp:
             raw = gzip.decompress(resp.read())
+        import os, re
+        fb_max = max(re.findall(br'start="(\d{8})', raw), default=b"")
+        cur_max = b""
+        if os.path.exists(OUTPUT_FILE):
+            with gzip.open(OUTPUT_FILE, "rb") as f:
+                cur_max = max(re.findall(br'start="(\d{8})', f.read()), default=b"")
+        if cur_max >= fb_max and cur_max:
+            print(f"[SKIP] Existing {OUTPUT_FILE} ({cur_max.decode()}) >= fallback ({fb_max.decode()})")
+            return
         with gzip.open(OUTPUT_FILE, "wb", compresslevel=9) as f:
             f.write(raw)
         print(f"[OK] Wrote fallback {OUTPUT_FILE}")
